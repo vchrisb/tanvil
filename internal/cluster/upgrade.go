@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/siderolabs/talos/cmd/talosctl/pkg/talos/action"
@@ -238,7 +240,7 @@ func (m *Manager) drain(ctx, nodeCtx context.Context, c *client.Client, node con
 
 	m.printf("Draining %s...\n", k8sName)
 
-	err = nodedrain.CordonAndDrain(ctx, kube, k8sName, nodedrain.Options{DrainTimeout: m.drainTimeout()}, m.report)
+	err = nodedrain.CordonAndDrain(ctx, kube, k8sName, nodedrain.Options{DrainTimeout: m.drainTimeout()}, m.drainReport())
 	if err != nil && m.Options.DeleteIfEvictionFails && ctx.Err() == nil {
 		m.printf("Draining %s failed (%v); deleting the remaining pods, bypassing PodDisruptionBudgets...\n", k8sName, err)
 
@@ -279,6 +281,37 @@ func (m *Manager) uncordon(ctx context.Context, k8sName string) error {
 func (m *Manager) report(u reporter.Update) {
 	if u.Message != "" {
 		m.printf("  %s\n", u.Message)
+	}
+}
+
+// drainReport returns a report func for one drain that collapses repeated eviction attempts.
+// kubectl's drain retries an eviction refused with 429 (usually a PodDisruptionBudget) every
+// 5 seconds and reports each attempt as "evicting pod ..." again; only the first attempt is
+// printed, followed by a single note once the pod is retried. Callbacks run concurrently, one
+// goroutine per pod, so they are serialized.
+func (m *Manager) drainReport() nodedrain.ReportFunc {
+	var (
+		mu       sync.Mutex
+		attempts = map[string]int{}
+	)
+
+	return func(u reporter.Update) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if _, pod, ok := strings.Cut(u.Message, ": evicting pod "); ok {
+			attempts[pod]++
+
+			switch attempts[pod] {
+			case 1:
+			case 2:
+				u.Message = fmt.Sprintf("%s (eviction refused, likely by a PodDisruptionBudget; retrying until the drain timeout)", u.Message)
+			default:
+				return
+			}
+		}
+
+		m.report(u)
 	}
 }
 

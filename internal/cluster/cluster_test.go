@@ -17,6 +17,7 @@ import (
 
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
+	"github.com/siderolabs/talos/pkg/reporter"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -954,5 +955,31 @@ func TestResetDryRunAndRequest(t *testing.T) {
 	if req.GetMode() != machineapi.ResetRequest_SYSTEM_DISK || !req.GetReboot() || req.GetGraceful() ||
 		len(req.GetSystemPartitionsToWipe()) != 2 || req.GetSystemPartitionsToWipe()[0].GetLabel() != "STATE" {
 		t.Errorf("unexpected request %v", req)
+	}
+}
+
+func TestDrainReportCollapsesEvictionRetries(t *testing.T) {
+	m, out := newTestManager(t, Options{})
+	report := m.drainReport()
+
+	for _, msg := range []string{
+		"n1: evicting pod ns/a",
+		"n1: evicting pod ns/b",
+		"n1: evicting pod ns/a",
+		"n1: evicting pod ns/a",
+		"n1: evicting pod ns/a",
+		"n1: evicted pod ns/b",
+		"n1: evicted pod ns/a",
+	} {
+		report(reporter.Update{Message: msg})
+	}
+
+	want := "  n1: evicting pod ns/a\n" +
+		"  n1: evicting pod ns/b\n" +
+		"  n1: evicting pod ns/a (eviction refused, likely by a PodDisruptionBudget; retrying until the drain timeout)\n" +
+		"  n1: evicted pod ns/b\n" +
+		"  n1: evicted pod ns/a\n"
+	if got := out.String(); got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
 }
