@@ -55,6 +55,14 @@ func (m *Manager) Upgrade(ctx context.Context, nodes []config.Node) error {
 		return nil
 	}
 
+	// Fail before the first node is upgraded rather than halfway through. The pod check either
+	// passes or is an error here, so --auto-continue-on-ready is enough unless it is skipped.
+	autoContinue := m.Options.AssumeYes || (m.Options.AutoContinueOnReady && !m.Options.SkipPodCheck)
+	if m.Options.NonInteractive && !m.Options.DryRun && len(nodes) > 1 && !autoContinue {
+		return fmt.Errorf("no node upgraded: %w: upgrading %d nodes needs --assume-yes, "+
+			"or --auto-continue-on-ready without --skip-pod-check", ErrInputRequired, len(nodes))
+	}
+
 	if err := m.EnsureNodesHealthy(ctx, nodes); err != nil {
 		return err
 	}

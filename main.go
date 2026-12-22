@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,22 +16,28 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
-	err := cli.NewRootCommand().ExecuteContext(ctx)
+	code := report(os.Stderr, cli.NewRootCommand().ExecuteContext(ctx))
 
+	stop()
+	os.Exit(code)
+}
+
+// report prints err and returns the exit status: 2 when "update --dry-run" found changes, 1 for
+// every other error. A cancelled operation is incomplete, so it must not look like a success.
+func report(w io.Writer, err error) int {
 	switch {
 	case err == nil:
-	case errors.Is(err, cluster.ErrCancelled):
-		fmt.Fprintln(os.Stderr, "Operation cancelled by user.")
+		return 0
 	case errors.Is(err, cluster.ErrChanges):
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	case errors.Is(err, cluster.ErrDrift):
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		fmt.Fprintln(w, err)
+
+		return 2
+	case errors.Is(err, cluster.ErrCancelled), errors.Is(err, cluster.ErrDrift):
+		fmt.Fprintln(w, err)
 	default:
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		os.Exit(1)
+		fmt.Fprintln(w, "Error:", err)
 	}
+
+	return 1
 }

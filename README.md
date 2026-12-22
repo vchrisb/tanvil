@@ -218,12 +218,16 @@ Before `update` and `upgrade` change a node, all pods that have not succeeded
 must be `Running` with every container ready. The kubeconfig for this check is
 fetched over the Talos API from this cluster, so it can never hit another
 cluster's context. After the change, the pods are checked every 15 seconds for
-up to 300 seconds, and two consecutive healthy snapshots are required. When a
-check fails you can retry, cancel, or explicitly continue.
+up to `--pod-check-timeout` (default 5m, must be longer than 15s), and two
+consecutive healthy snapshots are required. When a check fails you can retry
+(with the full timeout again), cancel, or explicitly continue.
 
 `upgrade --dry-run` still performs the initial pod check but skips the
 post-change wait, and only prints the node and target image.
 `update --dry-run` changes no node, so it runs no pod check.
+
+With `--non-interactive` a failed check is an error instead of a question, and
+the check before a change also waits up to `--pod-check-timeout`.
 
 Use `--skip-pod-check` to bypass both checks, for example while building a
 cluster or when the Kubernetes API is intentionally unavailable.
@@ -273,6 +277,42 @@ skipped, so an interrupted rolling upgrade can simply be started again;
 Between nodes it asks before continuing. `-y/--assume-yes` never asks;
 `--auto-continue-on-ready` only skips the question when the pod check passed.
 After a multi-node upgrade the cluster health check runs.
+
+## Running in CI
+
+`--non-interactive` makes sure `tanvil` never waits for an answer. It does not
+approve anything by itself: when a confirmation is needed, the command fails
+unless `-y/--assume-yes` is given too. A failed pod check stops the rollout at
+that node.
+
+Preview the changes, for example on a pull request:
+
+```shell
+tanvil update --dry-run --non-interactive
+```
+
+Apply them after the merge:
+
+```shell
+tanvil update --non-interactive --assume-yes
+```
+
+Upgrade Talos node by node, continuing only while the pods are ready:
+
+```shell
+tanvil upgrade --non-interactive --auto-continue-on-ready
+```
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Success; for `update --dry-run` and `diff`, no changes |
+| 1 | Error, cancelled, or `diff` found drift |
+| 2 | `update --dry-run` found changes |
+
+The job needs the secrets bundle (`spec.secretsFile`) and network access to the
+Talos and Kubernetes APIs. The bundle gives full control of the cluster, also
+for a dry run, so do not expose it to pull requests from untrusted forks. Run
+only one job per cluster at a time, and do not cancel a running one.
 
 ## Development
 

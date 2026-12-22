@@ -43,8 +43,14 @@ type Options struct {
 	Force bool
 	// AssumeYes skips the confirmation between nodes of a rolling upgrade.
 	AssumeYes bool
+	// NonInteractive never asks: a needed confirmation or a failed pod check is an error.
+	NonInteractive bool
 	// SkipPodCheck disables the pod readiness gate around node changes.
 	SkipPodCheck bool
+	// PodCheckTimeout bounds the wait for pod readiness after a node change and, with
+	// NonInteractive, also before it; zero means
+	// DefaultPodCheckTimeout. It must be longer than PodCheckInterval to ever pass.
+	PodCheckTimeout time.Duration
 	// AutoContinueOnReady skips the confirmation between nodes when the pod check passed.
 	AutoContinueOnReady bool
 	// NoDrain skips cordoning and draining a node before its upgrade reboot.
@@ -61,6 +67,14 @@ type Options struct {
 	// DeleteIfEvictionFails retries a failed drain by deleting the pods, bypassing PodDisruptionBudgets.
 	DeleteIfEvictionFails bool
 }
+
+const (
+	// DefaultPodCheckTimeout is the wait for pod readiness after a node change.
+	DefaultPodCheckTimeout = 5 * time.Minute
+	// PodCheckInterval is the time between two pod checks. Two consecutive healthy checks are
+	// required, so the check cannot pass before one interval has elapsed.
+	PodCheckInterval = 15 * time.Second
+)
 
 // Manager runs cluster operations for one cluster definition.
 type Manager struct {
@@ -102,11 +116,15 @@ func New(cluster *config.TalosCluster, opts Options) *Manager {
 		Factory:          factory.New(cluster.Spec.Image.FactoryHost()),
 		Out:              os.Stdout,
 		In:               bufio.NewReader(os.Stdin),
-		PodCheckTimeout:  300 * time.Second,
-		PodCheckInterval: 15 * time.Second,
+		PodCheckTimeout:  DefaultPodCheckTimeout,
+		PodCheckInterval: PodCheckInterval,
 		PodStableChecks:  2,
 		sleep:            sleepContext,
 		now:              time.Now,
+	}
+
+	if opts.PodCheckTimeout > 0 {
+		m.PodCheckTimeout = opts.PodCheckTimeout
 	}
 
 	m.liveVersion = m.nodeVersion
@@ -335,6 +353,10 @@ func (m *Manager) checkWritable(path string) error {
 
 // Confirm asks a yes/no question; "no" cancels the operation.
 func (m *Manager) Confirm(question string) error {
+	if m.Options.NonInteractive {
+		return fmt.Errorf("%w: %q; pass --assume-yes to approve", ErrInputRequired, question)
+	}
+
 	for {
 		m.printf("%s (y/n): ", question)
 
@@ -357,13 +379,16 @@ func (m *Manager) Confirm(question string) error {
 // ErrCancelled is returned when the user declines to continue.
 var ErrCancelled = errors.New("operation cancelled by user")
 
+// ErrInputRequired is returned instead of asking a question when NonInteractive is set.
+var ErrInputRequired = errors.New("confirmation required, but running with --non-interactive")
+
 func (m *Manager) readAnswer() (string, error) {
 	line, err := m.In.ReadString('\n')
 	if err != nil && (line == "" || !errors.Is(err, io.EOF)) {
 		if errors.Is(err, io.EOF) {
 			m.printf("\n")
 
-			return "", ErrCancelled
+			return "", fmt.Errorf("%w: no input available", ErrCancelled)
 		}
 
 		return "", err

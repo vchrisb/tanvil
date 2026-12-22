@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -95,6 +96,9 @@ func (m *Manager) reportPodCheck(unready []string, err error) {
 	m.printf("Pods are not ready:\n  %s\n", strings.Join(unready, "\n  "))
 }
 
+// ErrPodsNotReady is returned when the pod check fails and NonInteractive is set.
+var ErrPodsNotReady = errors.New("pod readiness check failed")
+
 // promptPodCheckFailure asks whether to retry or continue; cancelling returns ErrCancelled.
 func (m *Manager) promptPodCheckFailure() (retry bool, err error) {
 	for {
@@ -121,12 +125,16 @@ func (m *Manager) promptPodCheckFailure() (retry bool, err error) {
 }
 
 // EnsurePodsReady blocks a node change until all pods are ready or the user decides otherwise.
+// With NonInteractive there is nobody to ask for a retry, so it waits up to PodCheckTimeout.
 func (m *Manager) EnsurePodsReady(ctx context.Context, operation, node string) error {
 	if m.Options.SkipPodCheck {
 		return nil
 	}
 
 	m.printf("Checking pod readiness before %s %s...\n", operation, node)
+
+	deadline := m.now().Add(m.PodCheckTimeout)
+	waiting := false
 
 	for {
 		unready, err := m.checkPods(ctx)
@@ -138,6 +146,27 @@ func (m *Manager) EnsurePodsReady(ctx context.Context, operation, node string) e
 
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+
+		if m.Options.NonInteractive {
+			if remaining := deadline.Sub(m.now()); remaining > 0 {
+				if !waiting {
+					m.reportPodCheck(unready, err)
+					m.printf("Waiting up to %s for pod readiness...\n", m.PodCheckTimeout)
+
+					waiting = true
+				}
+
+				if err := m.sleep(ctx, min(m.PodCheckInterval, remaining)); err != nil {
+					return err
+				}
+
+				continue
+			}
+
+			m.reportPodCheck(unready, err)
+
+			return fmt.Errorf("%w before %s %s", ErrPodsNotReady, operation, node)
 		}
 
 		m.reportPodCheck(unready, err)
@@ -199,6 +228,10 @@ func (m *Manager) WaitForPods(ctx context.Context, operation, node string) (bool
 
 		if lastErr != nil || len(unready) > 0 {
 			m.reportPodCheck(unready, lastErr)
+		}
+
+		if m.Options.NonInteractive {
+			return false, fmt.Errorf("%w after %s %s", ErrPodsNotReady, operation, node)
 		}
 
 		retry, err := m.promptPodCheckFailure()

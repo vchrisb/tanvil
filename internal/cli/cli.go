@@ -35,6 +35,8 @@ func NewRootCommand() *cobra.Command {
 	pf := root.PersistentFlags()
 	pf.StringVarP(&flags.configFile, "config", "c", "tanvil.yaml", "cluster definition file")
 	pf.BoolVar(&flags.opts.DryRun, "dry-run", false, "show what would change without changing the cluster")
+	pf.BoolVar(&flags.opts.NonInteractive, "non-interactive", false,
+		"never ask, e.g. in CI: fail when a confirmation is needed (see --assume-yes) or the pod check fails")
 	pf.BoolVar(&flags.opts.Redact, "redact", true,
 		"replace private keys, tokens and encryption secrets in the output (--redact=false to show them)")
 	pf.BoolVar(&flags.opts.SubmitToFactory, "submit-to-factory", false,
@@ -154,10 +156,22 @@ func kubeconfigCmd(f *rootFlags) *cobra.Command {
 	}
 }
 
+// addPodCheckFlags adds the node safety flags and validates them before the command runs.
 func addPodCheckFlags(cmd *cobra.Command, f *rootFlags) {
+	cmd.Flags().DurationVar(&f.opts.PodCheckTimeout, "pod-check-timeout", cluster.DefaultPodCheckTimeout,
+		fmt.Sprintf("maximum time to wait for all pods to be ready after each node change, and before it with --non-interactive (more than %s)", cluster.PodCheckInterval))
 	cmd.Flags().BoolVar(&f.opts.SkipPodCheck, "skip-pod-check", false, "skip the pod readiness checks before and after each node change")
 	cmd.Flags().BoolVar(&f.opts.AllowNotReady, "allow-not-ready", false,
 		"change nodes even when Talos reports unmet readiness conditions")
+
+	cmd.PreRunE = func(*cobra.Command, []string) error {
+		// Two healthy checks one interval apart are needed, so a shorter timeout could never pass.
+		if f.opts.PodCheckTimeout <= cluster.PodCheckInterval {
+			return fmt.Errorf("--pod-check-timeout must be longer than %s, got %s", cluster.PodCheckInterval, f.opts.PodCheckTimeout)
+		}
+
+		return nil
+	}
 }
 
 func updateCmd(f *rootFlags) *cobra.Command {

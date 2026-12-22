@@ -399,6 +399,28 @@ func TestWaitForPodsTimeoutThenContinue(t *testing.T) {
 	}
 }
 
+func TestWaitForPodsCustomTimeout(t *testing.T) {
+	m, out := newTestManager(t, Options{PodCheckTimeout: 10 * time.Minute})
+	fakeClock(m)
+	m.In = bufio.NewReader(strings.NewReader("c\n"))
+	m.kube = fake.NewClientset(pod("a", "p", corev1.PodPending))
+
+	start := m.now()
+
+	passed, err := m.WaitForPods(context.Background(), "upgrading", "cp-01")
+	if err != nil || passed {
+		t.Fatalf("WaitForPods = %v, %v", passed, err)
+	}
+
+	if waited := m.now().Sub(start); waited != 10*time.Minute {
+		t.Errorf("waited %s, want 10m", waited)
+	}
+
+	if !strings.Contains(out.String(), "still failing after 10m0s") {
+		t.Errorf("expected the custom timeout in the output, got %q", out.String())
+	}
+}
+
 func TestConfirm(t *testing.T) {
 	m, _ := newTestManager(t, Options{})
 
@@ -981,5 +1003,107 @@ func TestDrainReportCollapsesEvictionRetries(t *testing.T) {
 		"  n1: evicted pod ns/a\n"
 	if got := out.String(); got != want {
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestNonInteractiveConfirmFails(t *testing.T) {
+	m, out, applied := updateFixture(t, Options{NonInteractive: true}, "y\n")
+
+	err := m.Update(context.Background(), m.Cluster.OrderedNodes(), "")
+	if !errors.Is(err, ErrInputRequired) || !strings.Contains(err.Error(), "--assume-yes") {
+		t.Fatalf("expected ErrInputRequired naming --assume-yes, got %v", err)
+	}
+
+	if len(*applied) != 0 || strings.Contains(out.String(), "(y/n)") {
+		t.Errorf("applied %v, output %q", *applied, out.String())
+	}
+}
+
+func TestNonInteractiveAssumeYesApplies(t *testing.T) {
+	m, _, applied := updateFixture(t, Options{NonInteractive: true, AssumeYes: true}, "")
+
+	if err := m.Update(context.Background(), m.Cluster.OrderedNodes(), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := strings.Join(*applied, ","); got != "worker-01" {
+		t.Errorf("applied to %q, want worker-01", got)
+	}
+}
+
+func TestNonInteractivePodChecksFailAfterTimeout(t *testing.T) {
+	for name, check := range map[string]func(*Manager) error{
+		"before": func(m *Manager) error { return m.EnsurePodsReady(context.Background(), "updating", "cp-01") },
+		"after": func(m *Manager) error {
+			_, err := m.WaitForPods(context.Background(), "updating", "cp-01")
+
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, out := newTestManager(t, Options{NonInteractive: true, PodCheckTimeout: 2 * time.Minute})
+			fakeClock(m)
+			m.In = bufio.NewReader(strings.NewReader("c\n"))
+			m.kube = fake.NewClientset(pod("a", "p", corev1.PodPending))
+
+			start := m.now()
+
+			if err := check(m); !errors.Is(err, ErrPodsNotReady) {
+				t.Fatalf("expected ErrPodsNotReady, got %v", err)
+			}
+
+			if waited := m.now().Sub(start); waited != 2*time.Minute {
+				t.Errorf("waited %s, want 2m", waited)
+			}
+
+			if strings.Contains(out.String(), "Choose") {
+				t.Errorf("asked a question: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestNonInteractivePodCheckBeforeChangeRecovers(t *testing.T) {
+	m, _ := newTestManager(t, Options{NonInteractive: true})
+	fakeClock(m)
+
+	m.kube = fake.NewClientset(pod("a", "p", corev1.PodPending))
+	sleep := m.sleep
+	m.sleep = func(ctx context.Context, d time.Duration) error {
+		m.kube = fake.NewClientset(pod("a", "p", corev1.PodRunning, true))
+
+		return sleep(ctx, d)
+	}
+
+	if err := m.EnsurePodsReady(context.Background(), "updating", "cp-01"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNonInteractiveUpgradeNeedsApprovalUpFront(t *testing.T) {
+	preflight := errors.New("reached the pre-flight check")
+
+	for name, tt := range map[string]struct {
+		opts Options
+		want error
+	}{
+		"no approval":              {Options{}, ErrInputRequired},
+		"auto-continue, no checks": {Options{AutoContinueOnReady: true, SkipPodCheck: true}, ErrInputRequired},
+		"auto-continue":            {Options{AutoContinueOnReady: true}, preflight},
+		"assume yes":               {Options{AssumeYes: true}, preflight},
+		"dry run":                  {Options{DryRun: true}, preflight},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt.opts.NonInteractive = true
+			m, _ := newTestManager(t, tt.opts)
+			m.liveVersion = fakeVersions(map[string]NodeVersion{})
+			m.liveHealth = func(context.Context, config.Node) (NodeHealth, error) { return NodeHealth{}, preflight }
+
+			err := m.Upgrade(context.Background(), m.Cluster.OrderedNodes())
+			// The pre-flight check may not wrap the error, so compare its text.
+			if err == nil || !strings.Contains(err.Error(), tt.want.Error()) {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+		})
 	}
 }
